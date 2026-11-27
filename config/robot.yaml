@@ -163,21 +163,28 @@ perception:
       cy: 540.0
       intrinsics_model: "pinhole"
     realsense:
+    # Below is the example GraspNet's image settings
+      #width: int = 1280
+      #height: int = 720
+      #fx: float = 927.17
+      #fy: float = 927.37
+      #cx: float = 651.32
+      #cy: float = 349.62
       driver: realsense
       model: "Intel RealSense D435i"
       serial: ""               # empty = first device
-      width: 640
-      height: 480
+      width: 1280 #640
+      height: 720 #480
       fps: 30
-      depth_width: 640
-      depth_height: 480
+      depth_width: 1280 #640
+      depth_height: 720 #480
       align_to_color: true
       enabled: true
       # Typical D435 640x480 placeholders; overwritten from rs2_intrinsics when open.
-      fx: 615.0
-      fy: 615.0
-      cx: 320.0
-      cy: 240.0
+      fx: 927.17 #615.0
+      fy: 927.37 #615.0
+      cx: 651.32 #320.0
+      cy: 349.62 #240.0
       intrinsics_model: "pinhole"
       depth_scale: 0.001
     k4a:

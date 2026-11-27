@@ -13,12 +13,13 @@ from ...utils.transforms import pose_to_matrix
 
 @dataclass
 class CameraIntrinsics:
-  width: int = 1920
-  height: int = 1080
-  fx: float = 800.0
-  fy: float = 800.0
-  cx: float = 960.0
-  cy: float = 540.0
+  # default graspnet setting
+  width: int = 1280  #1920
+  height: int = 720  #1080
+  fx: float = 927.17
+  fy: float = 927.37
+  cx: float = 651.32
+  cy: float = 349.62
   model: str = "pinhole"
 
   @classmethod

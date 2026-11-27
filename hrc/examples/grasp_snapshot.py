@@ -20,6 +20,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from hrc.perception.graspnet import engine
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
@@ -182,6 +183,26 @@ def main() -> int:
     )
 
   cloud = None if args.cloud is None else np.load(args.cloud)
+
+  print("\n========== PERCEPTION DIAGNOSTICS ==========")
+
+  print("Input mode:")
+  print("  RGB:", rgb.shape if rgb is not None else None)
+  print("  Depth:", depth.shape if depth is not None else None)
+
+  print("Calibration:")
+  print(f"  fx = {engine.intr.fx:.3f}")
+  print(f"  fy = {engine.intr.fy:.3f}")
+  print(f"  cx = {engine.intr.cx:.3f}")
+  print(f"  cy = {engine.intr.cy:.3f}")
+
+  print("Depth:")
+  print("  dtype:", depth.dtype if depth is not None else None)
+  print("  min:", np.nanmin(depth) if depth is not None else None)
+  print("  max:", np.nanmax(depth) if depth is not None else None)
+  print("  factor:", depth_factor_override)
+  print("============================================")
+
   result = engine.propose(rgb=rgb, depth=depth, cloud=cloud, tcp_pose_mm=tcp, joints=joints, kin=kin, top_k=args.top, workspace_mask=workspace_mask, depth_factor_override=depth_factor_override)
   depth_src = "file" if args.depth else ("live" if live_depth is not None else ("cloud" if cloud is not None else "synthetic"))
 
