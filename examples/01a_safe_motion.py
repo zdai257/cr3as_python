@@ -8,12 +8,16 @@ from dobot_sdk import DobotRobot
 from dobot_sdk import CoordinateType
 import time
 
+from hrc.robot import CS3ASRobot 
+
 HOME = [0, 0, 0, 0, 0, 0]
 SAFE_POSE = [-115.77, -6.38, 76.08, 21.82, -91.69, 100.43]
 
 def main():
   try:
-    with DobotRobot.from_config() as robot:
+    with CS3ASRobot.from_config() as robot:
+      robot.prepare(enable=True, connect_gripper=False, connect_camera=False)
+
       print("=" * 50)
       print("2. Motion-control example")
       print("=" * 50)
@@ -61,6 +65,9 @@ def main():
       print("\n" + "=" * 50)
       print("✅ Motion-control example done")
       print("=" * 50)
+
+      # disable robot whilst clearing SafeSkin warnings
+      robot.shutdown(disable=False, skins_off=True)
       
   except Exception as e:
     print(f"\n❌ Error: {e}")
