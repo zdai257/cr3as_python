@@ -23,6 +23,17 @@ def _mat4(rotation_3x3: np.ndarray, t_m: Sequence[float]) -> np.ndarray:
 
 @dataclass
 class GraspProposal:
+  """One parallel-jaw grasp in the camera (OpenCV) frame.
+
+  `rotation_cam` columns follow the GraspNet-1Billion grasp frame:
+    X = approach direction (palm → fingertips)
+    Y = jaw closing direction (fingers at y = ±width/2)
+    Z = finger height direction
+  `center_cam_m` lies between the jaws; the fingertips are `depth_m` further
+  along +X. Note this is NOT the Dobot/PGEA TCP convention (tool Z = approach):
+  re-map the axes before commanding a TCP pose from `pose_in(...)`.
+  """
+
   score: float
   width_m: float
   height_m: float
@@ -57,9 +68,19 @@ class GraspProposal:
     frac = (gap - model.MIN_GAP_MM) / max(model.STROKE_MM, 1e-6)
     return float(np.clip(frac, 0.0, 1.0) * 1000.0)
 
-  def fits_pgea(self, model: Optional[PGEA5026Model] = None, slack_mm: float = 0.5) -> bool:
+  def fits_pgea(
+    self,
+    model: Optional[PGEA5026Model] = None,
+    slack_mm: float = 0.5,
+    max_depth_mm: Optional[float] = None,
+  ) -> bool:
+    """Jaw gap within the PGEA stroke and (optionally) depth within finger reach."""
     model = model or PGEA5026Model()
-    return (model.MIN_GAP_MM - slack_mm) <= self.width_mm <= (model.MAX_GAP_MM + slack_mm)
+    if not (model.MIN_GAP_MM - slack_mm) <= self.width_mm <= (model.MAX_GAP_MM + slack_mm):
+      return False
+    if max_depth_mm is not None and float(self.depth_m) * 1000.0 > float(max_depth_mm) + 1e-6:
+      return False
+    return True
 
   def as_dict(self) -> dict:
     pose = self.pose_cam_mm()
@@ -73,6 +94,17 @@ class GraspProposal:
       "pose_cam_mm_deg": pose.round(3).tolist(),
       "object_id": int(self.object_id),
     }
+
+  def to_graspnet_row(self) -> np.ndarray:
+    """Inverse of from_graspnet_row: 17-vector GraspGroup layout."""
+    return np.concatenate(
+      [
+        [self.score, self.width_m, self.height_m, self.depth_m],
+        np.asarray(self.rotation_cam, dtype=float).reshape(9),
+        np.asarray(self.center_cam_m, dtype=float).reshape(3),
+        [self.object_id],
+      ]
+    )
 
   @classmethod
   def from_graspnet_row(cls, row: Sequence[float], source: str = "graspnet") -> "GraspProposal":
@@ -97,6 +129,7 @@ def filter_for_pgea(
   *,
   min_score: float = 0.0,
   slack_mm: float = 0.5,
+  max_depth_mm: Optional[float] = None,
   model: Optional[PGEA5026Model] = None,
 ) -> List[GraspProposal]:
   model = model or PGEA5026Model()
@@ -104,10 +137,17 @@ def filter_for_pgea(
   for g in grasps:
     if g.score < min_score:
       continue
-    if not g.fits_pgea(model, slack_mm=slack_mm):
+    if not g.fits_pgea(model, slack_mm=slack_mm, max_depth_mm=max_depth_mm):
       continue
     out.append(g)
   return out
+
+
+def grasps_to_array(grasps: Sequence[GraspProposal]) -> np.ndarray:
+  """(M, 17) GraspGroup-style array."""
+  if not grasps:
+    return np.zeros((0, 17), dtype=float)
+  return np.stack([g.to_graspnet_row() for g in grasps])
 
 
 def sort_by_score(grasps: Sequence[GraspProposal]) -> List[GraspProposal]:

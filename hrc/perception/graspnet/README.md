@@ -10,7 +10,7 @@ Cameras are selected in `config/robot.yaml` (`perception.camera`: `uvc` | `reals
 |-------|--------|
 | Flange | CS3AS tool flange. PGEA TCP is **118 mm** along +Z. |
 | Camera | 3D-printed clamp [`models/camera_holder/cr3_camera_half_clear.step`](../../../models/camera_holder/README.md) is the **ELP** wrist CAD. Optical axis ≈ flange +Z, **5° inward**. `t_flange_cam_mm ≈ [91.66, 0, 57.07]`. **Recalibrate when swapping a D435i or Kinect.** **`calibrated: false` until you run an eye-in-hand calibration.** |
-| Gripper | Jaw gap **1.2–27.2 mm**. GraspNet widths outside that range are dropped. |
+| Gripper | Jaw gap **1.2–27.2 mm**, fingers **18 mm**. Grasps outside that are dropped unless `--no-gripper-filter`. |
 
 06MT-KL170IR (UVC example): OV2710, 1920×1080 @ 30 FPS MJPEG, ~170° fisheye. Pinhole `fx/fy` in `config/robot.yaml` is a placeholder — calibrate (or undistort the fisheye) before trusting metric poses. D435i / Kinect overwrite `fx/fy/cx/cy` from the live SDK when the device opens.
 
@@ -58,21 +58,54 @@ Without graspnet-baseline / without a checkpoint, `GraspNetEngine` still runs a 
 ## Run
 
 ```bash
-# Synthetic depth (no robot, no weights) — UVC / RGB-only
+# Offline smoke run: perception.offline_input in robot.yaml
+# (default = graspnet-baseline's example image + its exact intrinsics)
 python hrc/examples/grasp_snapshot.py
 
-# Live frame from perception.camera (UVC synthesizes depth; D435i/Kinect use live depth)
+# Live camera: bare --camera = RealSense D435i; device SDK supplies the intrinsics
 python hrc/examples/grasp_snapshot.py --camera
-python hrc/examples/grasp_snapshot.py --camera --driver realsense
-python hrc/examples/grasp_snapshot.py --camera --driver k4a
+python hrc/examples/grasp_snapshot.py --camera k4a
 
-# RGB-D files (depth in millimetres or metres)
-python hrc/examples/grasp_snapshot.py --rgb shot.png --depth depth.png
-
-# Real GraspNet
-python hrc/examples/grasp_snapshot.py --rgb shot.png --depth depth.png \
-  --checkpoint weights/graspnet/checkpoint-rs.tar --top 20
+# Your own RGB-D files: set offline_input width/height/fx/fy/cx/cy, or pass --meta
+python hrc/examples/grasp_snapshot.py --rgb shot.png --depth depth.png --workspace-mask mask.png --meta meta.mat
 ```
+
+`--camera` and the offline file options are mutually exclusive. Offline images
+whose resolution does not match `offline_input` (and have no `--meta`) are
+rejected rather than unprojected with the wrong K.
+
+**PGEA-50-26 filter (on by default).** Grasps are kept only if the jaw gap fits
+1.2–27.2 mm (+0.5 mm slack) and GraspNet `depth` ≤ 18 mm (finger length from the
+URDF); it runs after collision checking and before NMS. Tune via
+`perception.graspnet.gripper_*`, disable per run with `--no-gripper-filter`.
+GraspNet's example scene contains only objects wider than the PGEA stroke
+(narrowest raw proposal ≈ 30 mm), so the default smoke run reports 0 feasible
+grasps — add `--no-gripper-filter` to see the full GraspNet output there.
+
+Reproduce the official graspnet-baseline demo (same inputs, same post-processing):
+
+```bash
+python hrc/examples/grasp_snapshot.py --no-gripper-filter --top 50 --seed 0
+```
+
+### Getting overlays that line up
+
+* **Intrinsics must belong to the images.** The depth→cloud unprojection and the
+  overlay projection both use `engine.intr`. For files, pass the capture camera's
+  `meta.mat` (`--meta` / `--example-dir`); the demo images use
+  `fx=631.55 fy=631.21 cx=638.44 cy=366.50`, *not* the GraspNet-1Billion dataset
+  D435 values (927.17 / 651.32 …). Live RealSense/Kinect frames carry their own K.
+* **Grasp frame.** `rotation_cam` columns are GraspNet's: **X = approach**,
+  **Y = jaw closing**, **Z = finger height**. The centre sits between the jaws and the
+  fingertips are `depth` further along +X. (This is *not* the Dobot TCP convention,
+  where tool Z is the approach axis — remap before commanding motion.)
+* **Post-processing** (`postprocess.py`, numpy ports, verified identical to
+  graspnetAPI/open3d/grasp_nms): collision check on the **full** masked cloud
+  (`collision_thresh`, `voxel_size`, `approach_dist`) then grasp NMS
+  (`nms_translation_m`, `nms_rotation_deg`). Use `--no-nms` / `--collision-thresh 0`
+  to see the raw network clusters.
+* The overlay colours grasps like graspnetAPI (red = high score, blue = low) and
+  dims pixels outside the workspace mask.
 
 Library:
 

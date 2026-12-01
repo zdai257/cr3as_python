@@ -13,7 +13,8 @@ from ...utils.transforms import pose_to_matrix
 
 @dataclass
 class CameraIntrinsics:
-  # default graspnet setting
+  # Fallback only (GraspNet-1Billion dataset D435 @ 1280x720). Live cameras
+  # overwrite these; file inputs must supply their own K (meta.mat).
   width: int = 1280  #1920
   height: int = 720  #1080
   fx: float = 927.17
@@ -26,7 +27,11 @@ class CameraIntrinsics:
   def from_cfg(cls, cfg=None) -> "CameraIntrinsics":
     from ..cameras.base import camera_section
 
-    section = camera_section(cfg)
+    return cls.from_section(camera_section(cfg))
+
+  @classmethod
+  def from_section(cls, section) -> "CameraIntrinsics":
+    """Build from any mapping with width/height/fx/fy/cx/cy (missing → defaults)."""
     def g(name, default):
       if section is None:
         return default

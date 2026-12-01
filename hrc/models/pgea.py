@@ -29,6 +29,8 @@ class PGEA5026Model:
   STROKE_MM = 26.0
   MIN_GAP_MM = 1.2
   MAX_GAP_MM = 27.2
+  # Finger base at z=100 mm, fingertip/TCP at z=118 mm (urdf/pgea_50_26.urdf).
+  FINGER_LENGTH_MM = 18.0
   MASS_KG = 0.5
   FORCE_N = (15.0, 50.0)
   BODY_RADIUS_MM = 28.0

@@ -21,8 +21,9 @@ from .geometry import (
   sample_cloud,
   synthetic_table_depth,
 )
-from .grasps import GraspProposal, filter_for_pgea, sort_by_score
+from .grasps import GraspProposal, filter_for_pgea, grasps_to_array, sort_by_score
 from .mount import T_flange_cam, mount_as_dict, repo_root
+from .postprocess import collision_mask, grasp_nms
 from ...models.pgea import PGEA5026Model
 
 
@@ -123,6 +124,18 @@ class GraspNetEngine:
     self.num_view = int(_g(gn, "num_view", 300))
     self.collision_thresh = float(_g(gn, "collision_thresh", 0.01))
     self.voxel_size = float(_g(gn, "voxel_size", 0.01))
+    self.approach_dist = float(_g(gn, "approach_dist", 0.05))
+    # GraspGroup.nms() defaults in graspnetAPI (used by the official demo).
+    self.nms = bool(_g(gn, "nms", True))
+    self.nms_translation_m = float(_g(gn, "nms_translation_m", 0.03))
+    self.nms_rotation_deg = float(_g(gn, "nms_rotation_deg", 30.0))
+    # PGEA-50-26 feasibility filter (jaw gap 1.2-27.2 mm, 18 mm fingers).
+    self.gripper_filter = bool(_g(gn, "gripper_filter", True))
+    self.gripper_width_slack_mm = float(_g(gn, "gripper_width_slack_mm", 0.5))
+    max_depth = _g(gn, "gripper_max_depth_mm", PGEA5026Model.FINGER_LENGTH_MM)
+    self.gripper_max_depth_mm = None if max_depth in (None, "None", "null") else float(max_depth)
+    seed = _g(gn, "seed", None)
+    self.seed = None if seed in (None, "None", "null") else int(seed)
     self.top_k = int(_g(gn, "top_k", 50))
     self.min_score = float(_g(gn, "min_score", 0.05))
     self.depth_factor = float(_g(gn, "depth_factor", 1.0))
@@ -203,7 +216,12 @@ class GraspNetEngine:
     if self.device_name.startswith("cuda") and not torch.cuda.is_available():
       device = torch.device("cpu")
     net.to(device)
-    ckpt = torch.load(str(self.checkpoint), map_location=device)
+    try:
+      # The official checkpoints pickle non-tensor metadata (epoch, optimizer);
+      # torch>=2.6 defaults to weights_only=True and refuses to load them.
+      ckpt = torch.load(str(self.checkpoint), map_location=device, weights_only=False)
+    except TypeError:  # torch < 1.13 has no weights_only argument
+      ckpt = torch.load(str(self.checkpoint), map_location=device)
     state = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
     net.load_state_dict(state)
     net.eval()
@@ -262,7 +280,9 @@ class GraspNetEngine:
         workspace_mask=workspace_mask,
       )
     cloud = np.asarray(cloud, dtype=np.float32).reshape(-1, 3)
-    sampled, _ = sample_cloud(cloud, self.num_point, colors)
+    rng = None if self.seed is None else np.random.default_rng(self.seed)
+    sampled, _ = sample_cloud(cloud, self.num_point, colors, rng=rng)
+    stats: dict = {}
 
     T_fc = T_flange_cam(self.cfg)
     T_bf = T_base_flange_mm(tcp_pose_mm=tcp_pose_mm, cfg=self.cfg, joints=joints, kin=kin)
@@ -273,7 +293,8 @@ class GraspNetEngine:
     note = ""
     if self.load():
       try:
-        grasps = self._infer_graspnet(sampled)
+        # Collision checks use the full masked cloud, as in the official demo.
+        grasps = self._infer_graspnet(sampled, scene_cloud=cloud, stats=stats)
         backend = "graspnet"
       except Exception as exc:
         note = f"GraspNet forward failed ({exc}); geometric fallback"
@@ -287,8 +308,15 @@ class GraspNetEngine:
       grasps = geometric_grasps(sampled, gripper=self.gripper)
       note = "geometric fallback (install graspnet-baseline + a GraspNet checkpoint for the real model). " + note
 
-    # grasps = filter_for_pgea(grasps, min_score=self.min_score, model=self.gripper)
-    
+    if backend != "graspnet" and self.gripper_filter:
+      grasps = self._gripper_fit(grasps)
+    if self.gripper_filter and not grasps:
+      note = (note + " " if note else "") + (
+        "no proposal fits the PGEA-50-26 (gap "
+        f"{self.gripper.MIN_GAP_MM}-{self.gripper.MAX_GAP_MM} mm, depth <= "
+        f"{self.gripper_max_depth_mm} mm); disable with gripper_filter: false / --no-gripper-filter"
+      )
+
     grasps = sort_by_score(grasps)[: int(top_k or self.top_k)]
     return GraspResult(
       grasps=grasps,
@@ -300,47 +328,72 @@ class GraspNetEngine:
       T_base_cam_mm=T_bc,
       T_base_flange_mm=T_bf,
       note=note,
-      extra={"mount": mount_as_dict(self.cfg), "n_cloud": int(cloud.shape[0])},
+      extra={"mount": mount_as_dict(self.cfg), "n_cloud": int(cloud.shape[0]), **stats},
     )
 
-  def _infer_graspnet(self, cloud_sampled: np.ndarray) -> List[GraspProposal]:
+  def _infer_graspnet(
+    self,
+    cloud_sampled: np.ndarray,
+    scene_cloud: Optional[np.ndarray] = None,
+    stats: Optional[dict] = None,
+  ) -> List[GraspProposal]:
+    """Forward pass + the official demo's post-processing (collision → NMS)."""
     import torch
 
+    stats = {} if stats is None else stats
     end_points = {
       "point_clouds": torch.from_numpy(cloud_sampled[np.newaxis].astype(np.float32)).to(self._device)
     }
     with torch.no_grad():
       end_points = self._net(end_points)
       preds = self._pred_decode(end_points)
-    rows = preds[0].detach().cpu().numpy()
+    rows = preds[0].detach().cpu().numpy().reshape(-1, 17)
+    stats["n_raw"] = int(rows.shape[0])
+    scene = cloud_sampled if scene_cloud is None else scene_cloud
+    if self.collision_thresh > 0 and rows.shape[0] and scene.shape[0] > 32:
+      hit = collision_mask(
+        rows,
+        scene,
+        voxel_size=self.voxel_size,
+        approach_dist=self.approach_dist,
+        collision_thresh=self.collision_thresh,
+      )
+      rows = rows[~hit]
+    stats["n_collision_free"] = int(rows.shape[0])
     grasps = [GraspProposal.from_graspnet_row(row, source="graspnet") for row in rows]
-    if self.collision_thresh > 0 and cloud_sampled.shape[0] > 32:
-      grasps = self._collision_filter(grasps, cloud_sampled)
+    # Filter before NMS so a wide, higher-scored grasp cannot suppress a
+    # nearby grasp the PGEA can actually execute.
+    if self.gripper_filter:
+      grasps = self._gripper_fit(grasps)
+      stats["n_gripper_fit"] = len(grasps)
+    if self.nms and grasps:
+      rows = grasps_to_array(grasps)
+      keep = grasp_nms(rows, self.nms_translation_m, np.deg2rad(self.nms_rotation_deg))
+      grasps = [grasps[i] for i in keep]
+    stats["n_after_nms"] = len(grasps)
     return grasps
 
+  def _gripper_fit(self, grasps: List[GraspProposal]) -> List[GraspProposal]:
+    return filter_for_pgea(
+      grasps,
+      min_score=self.min_score,
+      slack_mm=self.gripper_width_slack_mm,
+      max_depth_mm=self.gripper_max_depth_mm,
+      model=self.gripper,
+    )
+
   def _collision_filter(self, grasps: List[GraspProposal], cloud: np.ndarray) -> List[GraspProposal]:
-    try:
-      from collision_detector import ModelFreeCollisionDetector  # type: ignore
-      from graspnetAPI import GraspGroup  # type: ignore
-    except Exception:
-      return grasps
-    arr = np.stack(
-      [
-        np.concatenate(
-          [
-            [g.score, g.width_m, g.height_m, g.depth_m],
-            np.asarray(g.rotation_cam).reshape(9),
-            np.asarray(g.center_cam_m).reshape(3),
-            [g.object_id],
-          ]
-        )
-        for g in grasps
-      ]
-    ) if grasps else np.zeros((0, 17))
-    gg = GraspGroup(arr)
-    det = ModelFreeCollisionDetector(np.asarray(cloud), voxel_size=self.voxel_size)
-    mask = det.detect(gg, approach_dist=0.05, collision_thresh=self.collision_thresh)
-    return [g for g, hit in zip(grasps, mask) if not hit]
+    """Drop grasps that collide with `cloud` (full scene cloud, camera metres)."""
+    if not grasps:
+      return []
+    hit = collision_mask(
+      grasps_to_array(grasps),
+      np.asarray(cloud),
+      voxel_size=self.voxel_size,
+      approach_dist=self.approach_dist,
+      collision_thresh=self.collision_thresh,
+    )
+    return [g for g, h in zip(grasps, hit) if not h]
 
 
 def geometric_grasps(cloud: np.ndarray, *, n: int = 8, gripper: Optional[PGEA5026Model] = None) -> List[GraspProposal]:
@@ -356,14 +409,17 @@ def geometric_grasps(cloud: np.ndarray, *, n: int = 8, gripper: Optional[PGEA502
   grasps = []
   for i, yaw in enumerate(np.linspace(0.0, np.pi, n, endpoint=False)):
     cy, sy = np.cos(yaw), np.sin(yaw)
-    # Approach along camera +Z; fingers open along a yawed X.
-    R = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]], dtype=float)
+    # GraspNet frame: column X = approach (camera +Z, top-down), column Y =
+    # jaw closing direction (yawed in the image plane), column Z = X × Y.
+    approach = np.array([0.0, 0.0, 1.0])
+    closing = np.array([cy, sy, 0.0])
+    R = np.stack([approach, closing, np.cross(approach, closing)], axis=1)
     grasps.append(
       GraspProposal(
         score=float(0.4 + 0.05 * np.cos(yaw)),
         width_m=float(width),
         height_m=0.02,
-        depth_m=0.02,
+        depth_m=0.01,  # within the PGEA's 18 mm fingers
         rotation_cam=R,
         center_cam_m=c.astype(float),
         source="geometric",

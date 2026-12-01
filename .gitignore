@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .pyc
 .DS_Store
+.vscode/
 **/.cache/
 weights/**/*.tar
 weights/**/*.pth
